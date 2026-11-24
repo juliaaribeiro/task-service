@@ -1,0 +1,248 @@
+name: CI/CD - task-service
+
+# Quando o pipeline roda:
+#  - push na main  -> Teste + Build (com publicação da imagem) + Deploy
+#  - pull request  -> Teste + Build (sem publicar e sem deploy)
+#  - manual        -> botão "Run workflow" na aba Actions
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write   # necessário para publicar a imagem no GitHub Container Registry
+
+env:
+  JAVA_VERSION: "21"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # ETAPA 1 - TESTE
+  # Roda os testes unitários e de integração. Se algum falhar, o pipeline para.
+  # ---------------------------------------------------------------------------
+  test:
+    name: 1. Teste
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v4
+
+      - name: Configurar Java ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
+
+      - name: Executar testes (mvn verify)
+        run: mvn -B verify
+
+      - name: Resumo dos testes
+        if: always()
+        run: |
+          echo "## Resultado dos testes" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -h "Tests run" target/surefire-reports/*.txt >> "$GITHUB_STEP_SUMMARY" || echo "sem relatórios" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Guardar relatórios de teste e cobertura
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relatorios-de-teste
+          path: |
+            target/surefire-reports/
+            target/site/jacoco/
+
+  # ---------------------------------------------------------------------------
+  # ETAPA 2 - BUILD
+  # Gera o .jar, constrói a imagem Docker e publica no GHCR (ghcr.io).
+  # ---------------------------------------------------------------------------
+  build:
+    name: 2. Build
+    runs-on: ubuntu-latest
+    needs: test
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v4
+
+      - name: Configurar Java ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
+
+      - name: Gerar o .jar (mvn package)
+        run: mvn -B package -DskipTests
+
+      - name: Definir nome e tag da imagem
+        id: meta
+        run: |
+          REPO="ghcr.io/${GITHUB_REPOSITORY,,}"   # o GHCR exige letras minúsculas
+          TAG="${GITHUB_SHA::7}"                  # tag = commit curto
+          echo "repo=$REPO" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG"   >> "$GITHUB_OUTPUT"
+          echo "image=$REPO:$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Configurar Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login no GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Construir e publicar a imagem Docker
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ github.event_name != 'pull_request' }}
+          build-args: APP_VERSION=${{ steps.meta.outputs.tag }}
+          tags: |
+            ${{ steps.meta.outputs.image }}
+            ${{ steps.meta.outputs.repo }}:latest
+
+      - name: Resumo do build
+        run: |
+          echo "## Imagem gerada" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`${{ steps.meta.outputs.image }}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # ETAPA 3a - DEPLOY NO KUBERNETES
+  # Cria um cluster Kubernetes efêmero (kind) dentro do runner, aplica os
+  # manifestos da pasta k8s/, espera o rollout e faz um teste de fumaça na API.
+  # ---------------------------------------------------------------------------
+  deploy-kubernetes:
+    name: 3. Deploy (Kubernetes)
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.event_name != 'pull_request'
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v4
+
+      - name: Criar cluster Kubernetes (kind)
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: cicd
+
+      - name: Login no GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Disponibilizar a imagem para o cluster
+        run: |
+          docker pull ${{ needs.build.outputs.image }}
+          kind load docker-image ${{ needs.build.outputs.image }} --name cicd
+
+      - name: Apontar os manifestos para a nova imagem
+        run: |
+          IMAGE="${{ needs.build.outputs.image }}"
+          sed -i "s|newName: .*|newName: ${IMAGE%:*}|; s|newTag: .*|newTag: ${IMAGE##*:}|" k8s/kustomization.yaml
+          cat k8s/kustomization.yaml
+
+      - name: Aplicar manifestos (kubectl apply -k k8s/)
+        run: kubectl apply -k k8s/
+
+      - name: Aguardar o rollout
+        run: kubectl rollout status deployment/task-service -n task-service --timeout=180s
+
+      - name: Teste de fumaça (smoke test)
+        run: |
+          kubectl get pods,svc -n task-service -o wide
+          kubectl port-forward svc/task-service 8080:80 -n task-service &
+          sleep 5
+          curl -sf http://localhost:8080/actuator/health
+          echo
+          curl -sf http://localhost:8080/api/info
+          echo
+          curl -sf -X POST http://localhost:8080/api/tasks \
+               -H 'Content-Type: application/json' \
+               -d '{"title":"Tarefa criada pelo pipeline"}'
+          echo
+          curl -sf http://localhost:8080/api/tasks
+
+      - name: Logs em caso de falha
+        if: failure()
+        run: |
+          kubectl describe pods -n task-service
+          kubectl logs -l app=task-service -n task-service --tail=100
+
+  # ---------------------------------------------------------------------------
+  # ETAPA 3b - DEPLOY NO NOMAD
+  # Sobe um agente Nomad (modo dev) no runner, executa o job da pasta nomad/,
+  # espera o deployment ficar saudável e faz um teste de fumaça na API.
+  # ---------------------------------------------------------------------------
+  deploy-nomad:
+    name: 3. Deploy (Nomad)
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.event_name != 'pull_request'
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v4
+
+      - name: Instalar o Nomad
+        run: |
+          wget -qO- https://apt.releases.hashicorp.com/gpg | sudo gpg --dearmor -o /usr/share/keyrings/hashicorp.gpg
+          echo "deb [signed-by=/usr/share/keyrings/hashicorp.gpg] https://apt.releases.hashicorp.com $(lsb_release -cs) main" \
+            | sudo tee /etc/apt/sources.list.d/hashicorp.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq nomad
+          nomad version
+
+      - name: Iniciar agente Nomad (modo dev)
+        run: |
+          sudo nohup nomad agent -dev > nomad.log 2>&1 &
+          for i in $(seq 1 30); do
+            nomad node status 2>/dev/null | grep -q ready && break
+            sleep 2
+          done
+          nomad node status
+
+      - name: Login no GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Baixar a imagem
+        run: docker pull ${{ needs.build.outputs.image }}
+
+      - name: Validar o job
+        run: nomad job validate -var="image=${{ needs.build.outputs.image }}" nomad/task-service.nomad.hcl
+
+      - name: Executar o job (nomad job run)
+        run: nomad job run -var="image=${{ needs.build.outputs.image }}" nomad/task-service.nomad.hcl
+
+      - name: Teste de fumaça (smoke test)
+        run: |
+          nomad job status task-service
+          ADDR=$(nomad service info -json task-service | jq -r '.[0] | "\(.Address):\(.Port)"')
+          echo "Serviço registrado em $ADDR"
+          curl -sf "http://$ADDR/actuator/health"
+          echo
+          curl -sf "http://$ADDR/api/info"
+          echo
+          curl -sf -X POST "http://$ADDR/api/tasks" \
+               -H 'Content-Type: application/json' \
+               -d '{"title":"Tarefa criada pelo pipeline (Nomad)"}'
+
+      - name: Logs em caso de falha
+        if: failure()
+        run: |
+          cat nomad.log | tail -100
+          nomad job status task-service || true
+          ALLOC=$(nomad job allocs -json task-service | jq -r '.[0].ID') && nomad alloc logs -stderr "$ALLOC" || true

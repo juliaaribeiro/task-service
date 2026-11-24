@@ -1,0 +1,60 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: task-service
+  namespace: task-service
+  labels:
+    app: task-service
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app: task-service
+  strategy:
+    type: RollingUpdate          # troca os pods aos poucos, sem derrubar o serviço
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: task-service
+    spec:
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: task-service
+          # A imagem real (ghcr.io/<usuario>/task-service:<commit>) é definida
+          # pelo pipeline através do kustomization.yaml
+          image: task-service
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: task-service-config
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          startupProbe:            # dá tempo para a JVM subir
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            periodSeconds: 5
+            failureThreshold: 24
+          readinessProbe:          # só recebe tráfego quando está pronta
+            httpGet:
+              path: /actuator/health/readiness
+              port: http
+            periodSeconds: 10
+          livenessProbe:           # reinicia o container se travar
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            periodSeconds: 15

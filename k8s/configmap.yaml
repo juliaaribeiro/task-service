@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: task-service-config
+  namespace: task-service
+data:
+  APP_PLATFORM: "kubernetes"
+  JAVA_OPTS: "-XX:MaxRAMPercentage=75"

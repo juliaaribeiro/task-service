@@ -1,0 +1,21 @@
+server:
+  port: ${PORT:8080}
+  shutdown: graceful
+
+spring:
+  application:
+    name: task-service
+
+app:
+  version: ${APP_VERSION:dev}
+  platform: ${APP_PLATFORM:local}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      probes:
+        enabled: true   # habilita /actuator/health/liveness e /actuator/health/readiness

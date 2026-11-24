@@ -1,0 +1,16 @@
+# Aplicar tudo de uma vez:  kubectl apply -k k8s/
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - deployment.yaml
+  - service.yaml
+  - hpa.yaml
+
+# O pipeline substitui newName/newTag pela imagem publicada no GHCR
+images:
+  - name: task-service
+    newName: ghcr.io/SEU_USUARIO/task-service
+    newTag: latest
