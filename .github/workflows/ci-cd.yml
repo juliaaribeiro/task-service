@@ -172,7 +172,7 @@ jobs:
                -H 'Content-Type: application/json' \
                -d '{"title":"Tarefa criada pelo pipeline"}'
           echo
-          curl -sf http://localhost:8080/api/tasks
+          curl -sf http://localhost:8080/api/tasks | grep "Tarefa criada pelo pipeline"
 
       - name: Logs em caso de falha
         if: failure()
