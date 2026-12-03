@@ -29,6 +29,10 @@ spec:
           # pelo pipeline através do kustomization.yaml
           image: task-service
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false 
+            capabilities:
+              drop: ["ALL"]                   
           ports:
             - name: http
               containerPort: 8080
